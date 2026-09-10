@@ -33,7 +33,7 @@ const hardwareClients = new Set();
 const mobileClients = new Set();
 let lastStatusUpdate = null;
 let lastProfile = null;
-let serverScheduledTimes = ["06:00", "17:00"];
+let serverScheduledTimes = [];
 let lastServerTriggerMinute = "";
 
 function checkServerSchedule() {
