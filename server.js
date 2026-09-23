@@ -2,8 +2,170 @@ require("dotenv").config();
 const http = require("http");
 const { WebSocketServer, WebSocket } = require("ws");
 
+const fs = require("fs");
+const path = require("path");
+
 const PORT = parseInt(process.env.PORT || "81", 10);
 const GATEWAY_NAME = process.env.GATEWAY_NAME || "Watering Socket Gateway";
+
+// File lưu trữ lịch hẹn tưới & cấu hình hệ thống bền vững trên Server
+const DATA_DIR = path.join(__dirname, "data");
+const SCHEDULE_FILE = path.join(DATA_DIR, "schedule.json");
+const SYSTEM_CONFIG_FILE = path.join(DATA_DIR, "system_config.json");
+const PUSH_TOKENS_FILE = path.join(DATA_DIR, "push_tokens.json");
+
+function loadScheduleFromFile() {
+  try {
+    if (fs.existsSync(SCHEDULE_FILE)) {
+      const content = fs.readFileSync(SCHEDULE_FILE, "utf-8");
+      const parsed = JSON.parse(content);
+      if (Array.isArray(parsed.start_times)) {
+        console.log(`📋 [Server Gateway] Đã nạp lịch hẹn từ file:`, parsed.start_times);
+        return parsed.start_times;
+      }
+    }
+  } catch (e) {
+    console.error("⚠️ [Server Gateway] Lỗi khi nạp schedule.json:", e.message);
+  }
+  return ["06:00", "17:00"];
+}
+
+function saveScheduleToFile(times) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(
+      SCHEDULE_FILE,
+      JSON.stringify({ start_times: times, updated_at: new Date().toISOString() }, null, 2),
+      "utf-8"
+    );
+  } catch (e) {
+    console.error("⚠️ [Server Gateway] Lỗi khi ghi file schedule.json:", e.message);
+  }
+}
+
+function loadSystemConfigFromFile() {
+  try {
+    if (fs.existsSync(SYSTEM_CONFIG_FILE)) {
+      const content = fs.readFileSync(SYSTEM_CONFIG_FILE, "utf-8");
+      const parsed = JSON.parse(content);
+      if (Array.isArray(parsed.locked_valves)) {
+        console.log(`🔒 [Server Gateway] Đã nạp danh sách van khóa từ file:`, parsed.locked_valves);
+        return parsed.locked_valves;
+      }
+    }
+  } catch (e) {
+    console.error("⚠️ [Server Gateway] Lỗi khi nạp system_config.json:", e.message);
+  }
+  return [];
+}
+
+function saveSystemConfigToFile(lockedValves) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(
+      SYSTEM_CONFIG_FILE,
+      JSON.stringify({ locked_valves: lockedValves, updated_at: new Date().toISOString() }, null, 2),
+      "utf-8"
+    );
+  } catch (e) {
+    console.error("⚠️ [Server Gateway] Lỗi khi ghi file system_config.json:", e.message);
+  }
+}
+
+function loadPushTokensFromFile() {
+  try {
+    if (fs.existsSync(PUSH_TOKENS_FILE)) {
+      const content = fs.readFileSync(PUSH_TOKENS_FILE, "utf-8");
+      const parsed = JSON.parse(content);
+      if (Array.isArray(parsed.tokens)) {
+        console.log(`📲 [Server Gateway] Đã nạp ${parsed.tokens.length} Push Token(s) từ file.`);
+        return parsed.tokens;
+      }
+    }
+  } catch (e) {
+    console.error("⚠️ [Server Gateway] Lỗi khi nạp push_tokens.json:", e.message);
+  }
+  return [];
+}
+
+function savePushTokensToFile(tokens) {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(
+      PUSH_TOKENS_FILE,
+      JSON.stringify({ tokens: tokens, updated_at: new Date().toISOString() }, null, 2),
+      "utf-8"
+    );
+  } catch (e) {
+    console.error("⚠️ [Server Gateway] Lỗi khi ghi file push_tokens.json:", e.message);
+  }
+}
+
+let serverPushTokens = loadPushTokensFromFile();
+
+function registerOrUpdatePushToken(token, enabled = true) {
+  if (!token || typeof token !== "string" || !token.trim()) return;
+  const cleanToken = token.trim();
+  const existingIdx = serverPushTokens.findIndex((t) => t.token === cleanToken);
+  if (existingIdx >= 0) {
+    serverPushTokens[existingIdx].enabled = Boolean(enabled);
+    serverPushTokens[existingIdx].updated_at = new Date().toISOString();
+  } else {
+    serverPushTokens.push({
+      token: cleanToken,
+      enabled: Boolean(enabled),
+      updated_at: new Date().toISOString(),
+    });
+  }
+  savePushTokensToFile(serverPushTokens);
+  console.log(`📲 [Server Gateway] Cập nhật Push Token (${cleanToken.slice(0, 20)}...): enabled=${enabled}`);
+}
+
+async function sendExpoPushNotification(title, body, data = {}) {
+  const activeTokens = serverPushTokens
+    .filter((t) => t.enabled !== false && typeof t.token === "string" && t.token.startsWith("ExponentPushToken"))
+    .map((t) => t.token);
+
+  if (activeTokens.length === 0) {
+    console.log(`📲 [Push Notification] Không có Token thiết bị nào đang kích hoạt nhận thông báo.`);
+    return;
+  }
+
+  console.log(`🚀 [Push Notification] Đang gửi thông báo tới ${activeTokens.length} thiết bị: "${title}" - "${body}"`);
+
+  const messages = activeTokens.map((to) => ({
+    to,
+    sound: "default",
+    title,
+    body,
+    data,
+    priority: "high",
+    channelId: "watering-channel",
+  }));
+
+  try {
+    const response = await fetch("https://exp.host/--/api/v2/push/send", {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Accept-encoding": "gzip, deflate",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(messages),
+    });
+
+    const result = await response.json();
+    console.log(`✅ [Push Notification] Kết quả gửi:`, JSON.stringify(result));
+  } catch (error) {
+    console.error(`❌ [Push Notification] Lỗi khi gửi tới Expo Push API:`, error.message);
+  }
+}
 
 // Khởi tạo HTTP Server (cho phép health check trên Cloud / Render / Railway)
 const server = http.createServer((req, res) => {
@@ -16,6 +178,9 @@ const server = http.createServer((req, res) => {
         uptime_sec: Math.floor(process.uptime()),
         hardware_clients: hardwareClients.size,
         mobile_clients: mobileClients.size,
+        scheduled_times: serverScheduledTimes,
+        locked_valves: serverLockedValves,
+        push_tokens_count: serverPushTokens.filter((t) => t.enabled !== false).length,
         timestamp: new Date().toISOString(),
       })
     );
@@ -28,12 +193,13 @@ const server = http.createServer((req, res) => {
 // Khởi tạo WebSocket Server
 const wss = new WebSocketServer({ server });
 
-// Bộ nhớ RAM lưu trữ trạng thái gần nhất (In-Memory Cache - Không cần Database)
+// Bộ nhớ RAM lưu trữ trạng thái gần nhất (In-Memory Cache + Persistent Schedule & Config)
 const hardwareClients = new Set();
 const mobileClients = new Set();
 let lastStatusUpdate = null;
 let lastProfile = null;
-let serverScheduledTimes = [];
+let serverScheduledTimes = loadScheduleFromFile();
+let serverLockedValves = loadSystemConfigFromFile();
 let lastServerTriggerMinute = "";
 
 function checkServerSchedule() {
@@ -92,6 +258,11 @@ wss.on("connection", (ws, req) => {
       if (lastStatusUpdate) {
         ws.send(JSON.stringify(lastStatusUpdate));
       }
+      if (lastProfile) {
+        lastProfile.start_times = serverScheduledTimes;
+        ws.send(JSON.stringify(lastProfile));
+      }
+      ws.send(JSON.stringify({ event: "system_config", locked_valves: serverLockedValves }));
     } catch (e) {}
   }
 
@@ -118,20 +289,43 @@ wss.on("connection", (ws, req) => {
           console.log(`🔌 [${logTimestamp()}] Đã xác định client IP ${ip} là HARDWARE ESP32.`);
         }
 
-        // Lưu trạng thái gần nhất vào RAM
+        // Lưu trạng thái gần nhất vào RAM và kích hoạt thông báo Push khi trạng thái tưới tự động thay đổi
         if (data.event === "status_update") {
+          const prevRunning = lastStatusUpdate ? Boolean(lastStatusUpdate.auto_running) : false;
+          const nowRunning = Boolean(data.auto_running);
+
+          if (!prevRunning && nowRunning) {
+            console.log(`🔔 [Push Notification] Kích hoạt thông báo: BẮT ĐẦU tưới tự động!`);
+            sendExpoPushNotification(
+              "🌱 Hệ Thống Đang Tưới Tự Động",
+              "Chu trình tưới tự động đã được kích hoạt thành công.",
+              { event: "auto_start" }
+            );
+          } else if (prevRunning && !nowRunning && data.system_state === "Stop") {
+            console.log(`🔔 [Push Notification] Kích hoạt thông báo: HOÀN TẤT chu trình tưới!`);
+            sendExpoPushNotification(
+              "✅ Hoàn Thành Chu Trình Tưới",
+              "Hệ thống đã hoàn tất chu trình tưới tự động an toàn.",
+              { event: "auto_finish" }
+            );
+          }
+
           lastStatusUpdate = data;
         }
         if (data.cmd === "get_profile" && data.status === "ok") {
+          // Tự động đính kèm lịch hẹn giờ do Server quản lý vào phản hồi profile của Hardware
+          data.start_times = serverScheduledTimes;
           lastProfile = data;
         }
 
         console.log(`📥 [${logTimestamp()}] [Hardware -> Mobile]:`, data.event ? `event: ${data.event}` : (data.cmd ? `cmd: ${data.cmd}` : `status: ${data.status}`));
 
+        const outgoingStr = JSON.stringify(data);
+
         // Broadcast phản hồi này tới TẤT CẢ client Mobile
         for (const mobileWs of mobileClients) {
           if (mobileWs.readyState === WebSocket.OPEN && mobileWs !== ws) {
-            mobileWs.send(messageStr);
+            mobileWs.send(outgoingStr);
           }
         }
         return;
@@ -147,12 +341,101 @@ wss.on("connection", (ws, req) => {
 
         console.log(`📤 [${logTimestamp()}] [Mobile -> Hardware]: Lệnh "${data.cmd}" |`, JSON.stringify(data));
 
+        // 1. Quản lý Cấu hình Hệ thống & Danh sách Van Khóa (Mobile <-> Server)
+        if (data.cmd === "get_system_config") {
+          ws.send(
+            JSON.stringify({
+              status: "ok",
+              cmd: "get_system_config",
+              locked_valves: serverLockedValves,
+            })
+          );
+          return;
+        }
+
+        if (data.cmd === "set_system_config" && Array.isArray(data.locked_valves)) {
+          serverLockedValves = data.locked_valves
+            .map(Number)
+            .filter((v) => !isNaN(v) && v >= 1 && v <= 20);
+          saveSystemConfigToFile(serverLockedValves);
+          console.log(`🔒 [${logTimestamp()}] [Server Gateway] Đã lưu danh sách van khóa vào file:`, serverLockedValves);
+
+          const notifyPayload = JSON.stringify({
+            event: "system_config",
+            locked_valves: serverLockedValves,
+          });
+          for (const m of mobileClients) {
+            if (m.readyState === WebSocket.OPEN) {
+              m.send(notifyPayload);
+            }
+          }
+          ws.send(
+            JSON.stringify({
+              status: "ok",
+              cmd: "set_system_config",
+              locked_valves: serverLockedValves,
+            })
+          );
+          return;
+        }
+
+        // 2. Lớp kiểm soát an toàn (Safety Guard): Chặn bật van nếu van đang bị khóa trong Cài Đặt Hệ Thống
+        if (data.cmd === "toggle_valve" && data.state === 1 && serverLockedValves.includes(data.valve)) {
+          console.warn(`⚠️ [${logTimestamp()}] [Safety Guard] Từ chối mở Van ${data.valve} do đang bị khóa trong Cài Đặt Hệ Thống.`);
+          ws.send(
+            JSON.stringify({
+              status: "error",
+              message: `Van ${data.valve} đang bị khóa trong Cài Đặt Hệ Thống! Không thể bật thủ công.`,
+            })
+          );
+          return;
+        }
+
+        // 3. Quản lý Push Token Thông Báo (Đăng ký / Bật / Tắt)
+        if (data.cmd === "register_push_token" && data.token) {
+          registerOrUpdatePushToken(data.token, data.enabled ?? true);
+          ws.send(JSON.stringify({ status: "ok", cmd: "register_push_token" }));
+          return;
+        }
+
+        if (data.cmd === "set_notification_setting" && data.token) {
+          registerOrUpdatePushToken(data.token, Boolean(data.enabled));
+          ws.send(
+            JSON.stringify({
+              status: "ok",
+              cmd: "set_notification_setting",
+              enabled: Boolean(data.enabled),
+            })
+          );
+          return;
+        }
+
         if (data.cmd === "set_profile" && Array.isArray(data.start_times)) {
-          serverScheduledTimes = data.start_times.map((t) => t.trim());
-          console.log(`📋 [${logTimestamp()}] [Server Gateway] Đã lưu lịch hẹn tưới 24/7 trên Cloud:`, serverScheduledTimes);
+          serverScheduledTimes = data.start_times.map((t) => t.trim()).filter(Boolean);
+          saveScheduleToFile(serverScheduledTimes);
+          if (lastProfile) {
+            lastProfile.start_times = serverScheduledTimes;
+          }
+          console.log(`📋 [${logTimestamp()}] [Server Gateway] Đã lưu lịch hẹn tưới 24/7 vào file:`, serverScheduledTimes);
         }
 
         if (hardwareClients.size === 0) {
+          // Nếu Mobile gọi get_profile khi Hardware chưa kết nối, Server trả dữ liệu cache kèm lịch tưới
+          if (data.cmd === "get_profile") {
+            console.log(`ℹ️ [${logTimestamp()}] ESP32 chưa kết nối, gửi Profile/Schedule cache từ Server cho Mobile.`);
+            const profilePayload = lastProfile ? { ...lastProfile, start_times: serverScheduledTimes } : {
+              status: "ok",
+              cmd: "get_profile",
+              active_slot: 0,
+              name: "main",
+              watering_time_sec: 20,
+              relays: [],
+              start_times: serverScheduledTimes,
+            };
+            ws.send(JSON.stringify(profilePayload));
+            return;
+          }
+
           console.warn(`⚠️ [${logTimestamp()}] Chưa có bo mạch Hardware (ESP32) nào kết nối vào Server.`);
           ws.send(
             JSON.stringify({
