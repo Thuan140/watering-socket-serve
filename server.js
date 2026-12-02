@@ -202,6 +202,14 @@ let serverScheduledTimes = loadScheduleFromFile();
 let serverLockedValves = loadSystemConfigFromFile();
 let lastServerTriggerMinute = "";
 
+function isHardwareRunning(statusData) {
+  if (!statusData) return false;
+  if (typeof statusData.system_state === "string") {
+    return statusData.system_state.toLowerCase() === "profile";
+  }
+  return Boolean(statusData.auto_running);
+}
+
 function checkServerSchedule() {
   const now = new Date();
   // Giờ Việt Nam UTC+7
@@ -214,12 +222,12 @@ function checkServerSchedule() {
 
   if (serverScheduledTimes.includes(timeStr)) {
     lastServerTriggerMinute = timeStr;
-    if (lastStatusUpdate && lastStatusUpdate.auto_running === true) {
-      console.log(`⏰ [Server Gateway] Giờ hẹn (${timeStr}) nhưng ESP32 đang trong trạng thái tự động tưới (auto_running).`);
+    if (isHardwareRunning(lastStatusUpdate)) {
+      console.log(`⏰ [Server Gateway] Giờ hẹn (${timeStr}) nhưng ESP32 đang trong trạng thái tưới tự động.`);
       return;
     }
-    console.log(`⏰ [Server Gateway] ĐÚNG GIỜ HẸN TƯỚI TỰ ĐỘNG (${timeStr} UTC+7)! Đang phát lệnh start_auto tới Hardware...`);
-    const autoPayload = JSON.stringify({ cmd: "start_auto" });
+    console.log(`⏰ [Server Gateway] ĐÚNG GIỜ HẸN TƯỚI TỰ ĐỘNG (${timeStr} UTC+7)! Đang phát lệnh start_profile tới Hardware...`);
+    const autoPayload = JSON.stringify({ cmd: "start_profile" });
     for (const hw of hardwareClients) {
       if (hw.readyState === WebSocket.OPEN) {
         hw.send(autoPayload);
@@ -263,7 +271,7 @@ wss.on("connection", (ws, req) => {
         ws.send(JSON.stringify(lastProfile));
       }
       ws.send(JSON.stringify({ event: "system_config", locked_valves: serverLockedValves }));
-    } catch (e) {}
+    } catch (e) { }
   }
 
   ws.on("message", (rawMessage) => {
@@ -291,8 +299,11 @@ wss.on("connection", (ws, req) => {
 
         // Lưu trạng thái gần nhất vào RAM và kích hoạt thông báo Push khi trạng thái tưới tự động thay đổi
         if (data.event === "status_update") {
-          const prevRunning = lastStatusUpdate ? Boolean(lastStatusUpdate.auto_running) : false;
-          const nowRunning = Boolean(data.auto_running);
+          const prevRunning = isHardwareRunning(lastStatusUpdate);
+          const nowRunning = isHardwareRunning(data);
+          const isStoppedState =
+            typeof data.system_state === "string" &&
+            data.system_state.toLowerCase() === "stop";
 
           if (!prevRunning && nowRunning) {
             console.log(`🔔 [Push Notification] Kích hoạt thông báo: BẮT ĐẦU tưới tự động!`);
@@ -301,7 +312,7 @@ wss.on("connection", (ws, req) => {
               "Chu trình tưới tự động đã được kích hoạt thành công.",
               { event: "auto_start" }
             );
-          } else if (prevRunning && !nowRunning && data.system_state === "Stop") {
+          } else if (prevRunning && !nowRunning && isStoppedState) {
             console.log(`🔔 [Push Notification] Kích hoạt thông báo: HOÀN TẤT chu trình tưới!`);
             sendExpoPushNotification(
               "✅ Hoàn Thành Chu Trình Tưới",
@@ -380,11 +391,16 @@ wss.on("connection", (ws, req) => {
         }
 
         // 2. Lớp kiểm soát an toàn (Safety Guard): Chặn bật van nếu van đang bị khóa trong Cài Đặt Hệ Thống
-        if (data.cmd === "toggle_valve" && data.state === 1 && serverLockedValves.includes(data.valve)) {
+        if (
+          data.cmd === "toggle_valve" &&
+          (data.state === undefined || data.state === 1) &&
+          serverLockedValves.includes(data.valve)
+        ) {
           console.warn(`⚠️ [${logTimestamp()}] [Safety Guard] Từ chối mở Van ${data.valve} do đang bị khóa trong Cài Đặt Hệ Thống.`);
           ws.send(
             JSON.stringify({
               status: "error",
+              cmd: "toggle_valve",
               message: `Van ${data.valve} đang bị khóa trong Cài Đặt Hệ Thống! Không thể bật thủ công.`,
             })
           );
@@ -410,13 +426,19 @@ wss.on("connection", (ws, req) => {
           return;
         }
 
-        if (data.cmd === "set_profile" && Array.isArray(data.start_times)) {
-          serverScheduledTimes = data.start_times.map((t) => t.trim()).filter(Boolean);
-          saveScheduleToFile(serverScheduledTimes);
-          if (lastProfile) {
-            lastProfile.start_times = serverScheduledTimes;
+        let forwardMessageStr = messageStr;
+        if (data.cmd === "set_profile") {
+          if (Array.isArray(data.start_times)) {
+            serverScheduledTimes = data.start_times.map((t) => t.trim()).filter(Boolean);
+            saveScheduleToFile(serverScheduledTimes);
+            if (lastProfile) {
+              lastProfile.start_times = serverScheduledTimes;
+            }
+            console.log(`📋 [${logTimestamp()}] [Server Gateway] Đã lưu lịch hẹn tưới 24/7 vào file:`, serverScheduledTimes);
           }
-          console.log(`📋 [${logTimestamp()}] [Server Gateway] Đã lưu lịch hẹn tưới 24/7 vào file:`, serverScheduledTimes);
+          // Cắt bỏ field start_times (và name) không thuộc protocol phần cứng trước khi gửi xuống ESP32
+          const { start_times, name, ...hwProfilePayload } = data;
+          forwardMessageStr = JSON.stringify(hwProfilePayload);
         }
 
         if (hardwareClients.size === 0) {
@@ -426,9 +448,9 @@ wss.on("connection", (ws, req) => {
             const profilePayload = lastProfile ? { ...lastProfile, start_times: serverScheduledTimes } : {
               status: "ok",
               cmd: "get_profile",
-              active_slot: 0,
-              name: "main",
-              watering_time_sec: 20,
+              version: 0,
+              running: false,
+              watering_time_sec: 300,
               relays: [],
               start_times: serverScheduledTimes,
             };
@@ -440,6 +462,7 @@ wss.on("connection", (ws, req) => {
           ws.send(
             JSON.stringify({
               status: "error",
+              cmd: data.cmd,
               message: "Chưa có bo mạch ESP32 nào kết nối tới Socket Server. Vui lòng bật nguồn bo mạch!",
             })
           );
@@ -449,7 +472,7 @@ wss.on("connection", (ws, req) => {
         // Chuyển tiếp lệnh sang cho TẤT CẢ các bo mạch Hardware đang kết nối
         for (const hwWs of hardwareClients) {
           if (hwWs.readyState === WebSocket.OPEN && hwWs !== ws) {
-            hwWs.send(messageStr);
+            hwWs.send(forwardMessageStr);
           }
         }
       }
