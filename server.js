@@ -198,6 +198,7 @@ const hardwareClients = new Set();
 const mobileClients = new Set();
 let lastStatusUpdate = null;
 let lastProfile = null;
+let lastHardwareConfig = null;
 let serverScheduledTimes = loadScheduleFromFile();
 let serverLockedValves = loadSystemConfigFromFile();
 let lastServerTriggerMinute = "";
@@ -270,6 +271,9 @@ wss.on("connection", (ws, req) => {
         lastProfile.start_times = serverScheduledTimes;
         ws.send(JSON.stringify(lastProfile));
       }
+      if (lastHardwareConfig) {
+        ws.send(JSON.stringify(lastHardwareConfig));
+      }
       ws.send(JSON.stringify({ event: "system_config", locked_valves: serverLockedValves }));
     } catch (e) { }
   }
@@ -327,6 +331,14 @@ wss.on("connection", (ws, req) => {
           // Tự động đính kèm lịch hẹn giờ do Server quản lý vào phản hồi profile của Hardware
           data.start_times = serverScheduledTimes;
           lastProfile = data;
+        }
+        if ((data.cmd === "get_config" || data.cmd === "set_config" || data.cmd === "reset_config") && data.status === "ok") {
+          lastHardwareConfig = {
+            status: "ok",
+            cmd: "get_config",
+            nc_valves: Array.isArray(data.nc_valves) ? data.nc_valves : [],
+            safety_valve: typeof data.safety_valve === "number" ? data.safety_valve : 20,
+          };
         }
 
         console.log(`📥 [${logTimestamp()}] [Hardware -> Mobile]:`, data.event ? `event: ${data.event}` : (data.cmd ? `cmd: ${data.cmd}` : `status: ${data.status}`));
@@ -455,6 +467,12 @@ wss.on("connection", (ws, req) => {
               start_times: serverScheduledTimes,
             };
             ws.send(JSON.stringify(profilePayload));
+            return;
+          }
+
+          if (data.cmd === "get_config" && lastHardwareConfig) {
+            console.log(`ℹ️ [${logTimestamp()}] ESP32 chưa kết nối, gửi cấu hình NO/NC cache từ Server cho Mobile.`);
+            ws.send(JSON.stringify(lastHardwareConfig));
             return;
           }
 
