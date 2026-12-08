@@ -19,25 +19,43 @@ function loadScheduleFromFile() {
     if (fs.existsSync(SCHEDULE_FILE)) {
       const content = fs.readFileSync(SCHEDULE_FILE, "utf-8");
       const parsed = JSON.parse(content);
-      if (Array.isArray(parsed.start_times)) {
-        console.log(`📋 [Server Gateway] Đã nạp lịch hẹn từ file:`, parsed.start_times);
-        return parsed.start_times;
-      }
+      const startTimes = Array.isArray(parsed.start_times)
+        ? parsed.start_times
+        : ["06:00", "17:00"];
+      const activeMode =
+        parsed.active_mode === "groups" || parsed.active_mode === "relays"
+          ? parsed.active_mode
+          : "relays";
+      console.log(
+        `📋 [Server Gateway] Đã nạp lịch hẹn từ file:`,
+        startTimes,
+        "| active_mode:",
+        activeMode
+      );
+      return { start_times: startTimes, active_mode: activeMode };
     }
   } catch (e) {
     console.error("⚠️ [Server Gateway] Lỗi khi nạp schedule.json:", e.message);
   }
-  return ["06:00", "17:00"];
+  return { start_times: ["06:00", "17:00"], active_mode: "relays" };
 }
 
-function saveScheduleToFile(times) {
+function saveScheduleToFile(times, activeMode = "relays") {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
     fs.writeFileSync(
       SCHEDULE_FILE,
-      JSON.stringify({ start_times: times, updated_at: new Date().toISOString() }, null, 2),
+      JSON.stringify(
+        {
+          start_times: times,
+          active_mode: activeMode,
+          updated_at: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
       "utf-8"
     );
   } catch (e) {
@@ -179,6 +197,7 @@ const server = http.createServer((req, res) => {
         hardware_clients: hardwareClients.size,
         mobile_clients: mobileClients.size,
         scheduled_times: serverScheduledTimes,
+        active_mode: serverActiveMode,
         locked_valves: serverLockedValves,
         push_tokens_count: serverPushTokens.filter((t) => t.enabled !== false).length,
         timestamp: new Date().toISOString(),
@@ -198,15 +217,19 @@ const hardwareClients = new Set();
 const mobileClients = new Set();
 let lastStatusUpdate = null;
 let lastProfile = null;
+let pendingGroupsPayload = null;
 let lastHardwareConfig = null;
-let serverScheduledTimes = loadScheduleFromFile();
+const initialScheduleData = loadScheduleFromFile();
+let serverScheduledTimes = initialScheduleData.start_times;
+let serverActiveMode = initialScheduleData.active_mode;
 let serverLockedValves = loadSystemConfigFromFile();
 let lastServerTriggerMinute = "";
 
 function isHardwareRunning(statusData) {
   if (!statusData) return false;
   if (typeof statusData.system_state === "string") {
-    return statusData.system_state.toLowerCase() === "profile";
+    const state = statusData.system_state.toLowerCase();
+    return state === "profile" || state === "starting";
   }
   return Boolean(statusData.auto_running);
 }
@@ -227,8 +250,12 @@ function checkServerSchedule() {
       console.log(`⏰ [Server Gateway] Giờ hẹn (${timeStr}) nhưng ESP32 đang trong trạng thái tưới tự động.`);
       return;
     }
-    console.log(`⏰ [Server Gateway] ĐÚNG GIỜ HẸN TƯỚI TỰ ĐỘNG (${timeStr} UTC+7)! Đang phát lệnh start_profile tới Hardware...`);
-    const autoPayload = JSON.stringify({ cmd: "start_profile" });
+    const startCmd =
+      serverActiveMode === "groups" ? "start_profile_groups" : "start_profile_relays";
+    console.log(
+      `⏰ [Server Gateway] ĐÚNG GIỜ HẸN TƯỚI TỰ ĐỘNG (${timeStr} UTC+7)! Đang phát lệnh ${startCmd} tới Hardware...`
+    );
+    const autoPayload = JSON.stringify({ cmd: startCmd });
     for (const hw of hardwareClients) {
       if (hw.readyState === WebSocket.OPEN) {
         hw.send(autoPayload);
@@ -269,12 +296,19 @@ wss.on("connection", (ws, req) => {
       }
       if (lastProfile) {
         lastProfile.start_times = serverScheduledTimes;
+        lastProfile.active_mode = serverActiveMode;
         ws.send(JSON.stringify(lastProfile));
       }
       if (lastHardwareConfig) {
         ws.send(JSON.stringify(lastHardwareConfig));
       }
-      ws.send(JSON.stringify({ event: "system_config", locked_valves: serverLockedValves }));
+      ws.send(
+        JSON.stringify({
+          event: "system_config",
+          locked_valves: serverLockedValves,
+          active_mode: serverActiveMode,
+        })
+      );
     } catch (e) { }
   }
 
@@ -327,17 +361,57 @@ wss.on("connection", (ws, req) => {
 
           lastStatusUpdate = data;
         }
+        if (data.cmd === "set_profile" && data.status === "ok" && data.mode === "groups") {
+          if (pendingGroupsPayload) {
+            if (lastProfile) {
+              lastProfile.groups_profile = {
+                slot: 2,
+                version: typeof data.version === "number" ? data.version : 1,
+                group_count: pendingGroupsPayload.length,
+                groups: pendingGroupsPayload,
+              };
+            }
+            pendingGroupsPayload = null;
+          }
+        }
+        if (data.cmd === "set_profile" && data.status === "error") {
+          pendingGroupsPayload = null;
+        }
         if (data.cmd === "get_profile" && data.status === "ok") {
-          // Tự động đính kèm lịch hẹn giờ do Server quản lý vào phản hồi profile của Hardware
+          // Tự động đính kèm lịch hẹn giờ & chế độ đang áp dụng do Server quản lý vào phản hồi profile
           data.start_times = serverScheduledTimes;
+          data.active_mode = serverActiveMode;
           lastProfile = data;
+        }
+        if (data.cmd === "reset_profile" && data.status === "ok" && data.groups_version !== undefined) {
+          if (lastProfile && lastProfile.groups_profile) {
+            lastProfile.groups_profile = {
+              slot: 2,
+              version: data.groups_version,
+              group_count: 0,
+              groups: [],
+            };
+          }
+          if (serverActiveMode === "groups") {
+            serverActiveMode = "relays";
+            saveScheduleToFile(serverScheduledTimes, serverActiveMode);
+            if (lastProfile) lastProfile.active_mode = serverActiveMode;
+            const modePayload = JSON.stringify({
+              event: "system_config",
+              locked_valves: serverLockedValves,
+              active_mode: serverActiveMode,
+            });
+            for (const m of mobileClients) {
+              if (m.readyState === WebSocket.OPEN) m.send(modePayload);
+            }
+          }
         }
         if ((data.cmd === "get_config" || data.cmd === "set_config" || data.cmd === "reset_config") && data.status === "ok") {
           lastHardwareConfig = {
             status: "ok",
             cmd: "get_config",
             nc_valves: Array.isArray(data.nc_valves) ? data.nc_valves : [],
-            safety_valve: typeof data.safety_valve === "number" ? data.safety_valve : 20,
+            safety_valve: typeof data.safety_valve === "number" ? data.safety_valve : 1,
           };
         }
 
@@ -364,13 +438,77 @@ wss.on("connection", (ws, req) => {
 
         console.log(`📤 [${logTimestamp()}] [Mobile -> Hardware]: Lệnh "${data.cmd}" |`, JSON.stringify(data));
 
-        // 1. Quản lý Cấu hình Hệ thống & Danh sách Van Khóa (Mobile <-> Server)
+        // 1. Quản lý Cấu hình Hệ thống, Danh sách Van Khóa & Chế độ Slot độc quyền (Mobile <-> Server)
         if (data.cmd === "get_system_config") {
           ws.send(
             JSON.stringify({
               status: "ok",
               cmd: "get_system_config",
               locked_valves: serverLockedValves,
+              active_mode: serverActiveMode,
+            })
+          );
+          return;
+        }
+
+        if (data.cmd === "set_active_mode") {
+          const nextMode = data.active_mode;
+          if (nextMode !== "relays" && nextMode !== "groups") {
+            ws.send(
+              JSON.stringify({
+                status: "error",
+                cmd: "set_active_mode",
+                message: "Chế độ chỉ hỗ trợ 'relays' hoặc 'groups'.",
+              })
+            );
+            return;
+          }
+          if (isHardwareRunning(lastStatusUpdate)) {
+            ws.send(
+              JSON.stringify({
+                status: "error",
+                cmd: "set_active_mode",
+                message: "Không thể đổi chế độ khi hệ thống đang chạy chu trình tưới!",
+              })
+            );
+            return;
+          }
+          if (
+            nextMode === "groups" &&
+            lastProfile &&
+            lastProfile.groups_profile &&
+            Array.isArray(lastProfile.groups_profile.groups) &&
+            lastProfile.groups_profile.groups.length === 0
+          ) {
+            ws.send(
+              JSON.stringify({
+                status: "error",
+                cmd: "set_active_mode",
+                message: "Slot 2 chưa có nhóm nào. Vui lòng tạo ít nhất 1 nhóm trước khi kích hoạt!",
+              })
+            );
+            return;
+          }
+          serverActiveMode = nextMode;
+          saveScheduleToFile(serverScheduledTimes, serverActiveMode);
+          if (lastProfile) {
+            lastProfile.active_mode = serverActiveMode;
+          }
+          const modeNotifyPayload = JSON.stringify({
+            event: "system_config",
+            locked_valves: serverLockedValves,
+            active_mode: serverActiveMode,
+          });
+          for (const m of mobileClients) {
+            if (m.readyState === WebSocket.OPEN) {
+              m.send(modeNotifyPayload);
+            }
+          }
+          ws.send(
+            JSON.stringify({
+              status: "ok",
+              cmd: "set_active_mode",
+              active_mode: serverActiveMode,
             })
           );
           return;
@@ -386,6 +524,7 @@ wss.on("connection", (ws, req) => {
           const notifyPayload = JSON.stringify({
             event: "system_config",
             locked_valves: serverLockedValves,
+            active_mode: serverActiveMode,
           });
           for (const m of mobileClients) {
             if (m.readyState === WebSocket.OPEN) {
@@ -397,6 +536,29 @@ wss.on("connection", (ws, req) => {
               status: "ok",
               cmd: "set_system_config",
               locked_valves: serverLockedValves,
+              active_mode: serverActiveMode,
+            })
+          );
+          return;
+        }
+
+        // 1b. Safety Guard: Khóa chạy chéo slot (chỉ cho chạy đúng slot đang kích hoạt)
+        if (data.cmd === "start_profile_relays" && serverActiveMode !== "relays") {
+          ws.send(
+            JSON.stringify({
+              status: "error",
+              cmd: "start_profile_relays",
+              message: "Đang kích hoạt Slot 2 (Theo nhóm), không thể chạy Slot 1 (Tuần tự).",
+            })
+          );
+          return;
+        }
+        if (data.cmd === "start_profile_groups" && serverActiveMode !== "groups") {
+          ws.send(
+            JSON.stringify({
+              status: "error",
+              cmd: "start_profile_groups",
+              message: "Đang kích hoạt Slot 1 (Tuần tự), không thể chạy Slot 2 (Theo nhóm).",
             })
           );
           return;
@@ -440,16 +602,63 @@ wss.on("connection", (ws, req) => {
 
         let forwardMessageStr = messageStr;
         if (data.cmd === "set_profile") {
+          // Validate bổ sung cho Slot 2 (groups): tối đa 2 van/nhóm và không trùng van giữa các nhóm
+          if (Array.isArray(data.groups)) {
+            const usedValvesAcrossGroups = new Set();
+            for (let idx = 0; idx < data.groups.length; idx++) {
+              const g = data.groups[idx];
+              if (!g || !Array.isArray(g.relays)) continue;
+              if (g.relays.length > 2) {
+                ws.send(
+                  JSON.stringify({
+                    status: "error",
+                    cmd: "set_profile",
+                    message: `Nhom ${idx + 1} chi duoc toi da 2 van`,
+                  })
+                );
+                return;
+              }
+              for (const v of g.relays) {
+                if (usedValvesAcrossGroups.has(v)) {
+                  ws.send(
+                    JSON.stringify({
+                      status: "error",
+                      cmd: "set_profile",
+                      message: `Van ${v} da thuoc nhom khac (khong duoc trung van giua cac nhom)`,
+                    })
+                  );
+                  return;
+                }
+                usedValvesAcrossGroups.add(v);
+              }
+            }
+          }
+
+          let scheduleChanged = false;
           if (Array.isArray(data.start_times)) {
             serverScheduledTimes = data.start_times.map((t) => t.trim()).filter(Boolean);
-            saveScheduleToFile(serverScheduledTimes);
+            scheduleChanged = true;
+          }
+          if (data.active_mode === "relays" || data.active_mode === "groups") {
+            serverActiveMode = data.active_mode;
+            scheduleChanged = true;
+          }
+          if (scheduleChanged) {
+            saveScheduleToFile(serverScheduledTimes, serverActiveMode);
             if (lastProfile) {
               lastProfile.start_times = serverScheduledTimes;
+              lastProfile.active_mode = serverActiveMode;
             }
-            console.log(`📋 [${logTimestamp()}] [Server Gateway] Đã lưu lịch hẹn tưới 24/7 vào file:`, serverScheduledTimes);
+            console.log(`📋 [${logTimestamp()}] [Server Gateway] Đã lưu lịch hẹn & chế độ:`, serverScheduledTimes, serverActiveMode);
           }
-          // Cắt bỏ field start_times (và name) không thuộc protocol phần cứng trước khi gửi xuống ESP32
-          const { start_times, name, ...hwProfilePayload } = data;
+          // Cắt bỏ các field không thuộc protocol phần cứng trước khi gửi xuống ESP32
+          const { start_times, active_mode, name, ...hwProfilePayload } = data;
+          if (Array.isArray(hwProfilePayload.groups) && hardwareClients.size > 0) {
+            pendingGroupsPayload = hwProfilePayload.groups.map((g) => ({
+              relays: [...g.relays].sort((a, b) => a - b),
+              duration_sec: g.duration_sec,
+            }));
+          }
           forwardMessageStr = JSON.stringify(hwProfilePayload);
         }
 
@@ -457,15 +666,36 @@ wss.on("connection", (ws, req) => {
           // Nếu Mobile gọi get_profile khi Hardware chưa kết nối, Server trả dữ liệu cache kèm lịch tưới
           if (data.cmd === "get_profile") {
             console.log(`ℹ️ [${logTimestamp()}] ESP32 chưa kết nối, gửi Profile/Schedule cache từ Server cho Mobile.`);
-            const profilePayload = lastProfile ? { ...lastProfile, start_times: serverScheduledTimes } : {
-              status: "ok",
-              cmd: "get_profile",
-              version: 0,
-              running: false,
-              watering_time_sec: 300,
-              relays: [],
-              start_times: serverScheduledTimes,
-            };
+            const profilePayload = lastProfile
+              ? {
+                  ...lastProfile,
+                  start_times: serverScheduledTimes,
+                  active_mode: serverActiveMode,
+                }
+              : {
+                  status: "ok",
+                  cmd: "get_profile",
+                  running: false,
+                  running_mode: "",
+                  active_mode: serverActiveMode,
+                  relays_profile: {
+                    slot: 1,
+                    version: 0,
+                    watering_time_sec: 300,
+                    valve_count: 0,
+                    relays: [],
+                    relays_display: "{}",
+                    override: {},
+                  },
+                  groups_profile: {
+                    slot: 2,
+                    version: 0,
+                    group_count: 0,
+                    groups: [],
+                  },
+                  toggle_on: [],
+                  start_times: serverScheduledTimes,
+                };
             ws.send(JSON.stringify(profilePayload));
             return;
           }
