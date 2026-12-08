@@ -1,5 +1,6 @@
 node_modules
 .env
+data/
 mock-hardware.js
 mock_flash_profile.json
 npm-debug.log*
