@@ -22,25 +22,20 @@ function loadScheduleFromFile() {
       const startTimes = Array.isArray(parsed.start_times)
         ? parsed.start_times
         : ["06:00", "17:00"];
-      const activeMode =
-        parsed.active_mode === "groups" || parsed.active_mode === "relays"
-          ? parsed.active_mode
-          : "relays";
       console.log(
         `📋 [Server Gateway] Đã nạp lịch hẹn từ file:`,
         startTimes,
-        "| active_mode:",
-        activeMode
+        "| active_mode: groups"
       );
-      return { start_times: startTimes, active_mode: activeMode };
+      return { start_times: startTimes, active_mode: "groups" };
     }
   } catch (e) {
     console.error("⚠️ [Server Gateway] Lỗi khi nạp schedule.json:", e.message);
   }
-  return { start_times: ["06:00", "17:00"], active_mode: "relays" };
+  return { start_times: ["06:00", "17:00"], active_mode: "groups" };
 }
 
-function saveScheduleToFile(times, activeMode = "relays") {
+function saveScheduleToFile(times) {
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -50,7 +45,7 @@ function saveScheduleToFile(times, activeMode = "relays") {
       JSON.stringify(
         {
           start_times: times,
-          active_mode: activeMode,
+          active_mode: "groups",
           updated_at: new Date().toISOString(),
         },
         null,
@@ -235,11 +230,27 @@ let lastFwVersion = "";
 let lastOtaState = "idle";
 const initialScheduleData = loadScheduleFromFile();
 let serverScheduledTimes = initialScheduleData.start_times;
-let serverActiveMode = initialScheduleData.active_mode;
+const serverActiveMode = "groups";
 let serverLockedValves = loadSystemConfigFromFile();
 let lastServerTriggerKey = "";
 let lastKnownRunningState = false;
 let manualStopRequested = false;
+let lastAutoEnsureGroupsAt = 0;
+
+function ensureHardwareGroupsMode(force = false) {
+  if (hardwareClients.size === 0) return;
+  if (isHardwareRunning(lastStatusUpdate) || isHardwareOtaBusy(lastStatusUpdate)) return;
+  const now = Date.now();
+  if (!force && now - lastAutoEnsureGroupsAt < 10000) return;
+  lastAutoEnsureGroupsAt = now;
+  const payload = JSON.stringify({ cmd: "change_mode", mode: "groups" });
+  console.log(`🔄 [${logTimestamp()}] [Server Gateway] Tự động đồng bộ ESP32 sang chế độ groups...`);
+  for (const hw of hardwareClients) {
+    if (hw.readyState === WebSocket.OPEN) {
+      hw.send(payload);
+    }
+  }
+}
 
 function normalizeValveArray(arr) {
   if (!Array.isArray(arr)) return [];
@@ -300,13 +311,7 @@ function checkServerSchedule() {
       console.log(`⏰ [Server Gateway] Giờ hẹn (${timeStr}) nhưng ESP32 đang trong trạng thái tưới tự động.`);
       return;
     }
-    const effectiveMode =
-      lastStatusUpdate &&
-      (lastStatusUpdate.mode === "groups" || lastStatusUpdate.mode === "relays")
-        ? lastStatusUpdate.mode
-        : serverActiveMode;
-    const startCmd =
-      effectiveMode === "groups" ? "start_profile_groups" : "start_profile_relays";
+    const startCmd = "start_profile_groups";
     console.log(
       `⏰ [Server Gateway] ĐÚNG GIỜ HẸN TƯỚI TỰ ĐỘNG (${triggerKey} UTC+7)! Đang phát lệnh ${startCmd} tới Hardware...`
     );
@@ -482,16 +487,17 @@ wss.on("connection", (ws, req) => {
           }
           lastKnownRunningState = nowRunning;
 
-          // Đồng bộ Single Source of Truth từ ESP32: mode, locked_valves, safety_valves, fw_version, ota_state
-          if (data.mode === "relays" || data.mode === "groups") {
-            if (serverActiveMode !== data.mode) {
-              serverActiveMode = data.mode;
-              saveScheduleToFile(serverScheduledTimes, serverActiveMode);
-              if (lastProfile) {
-                lastProfile.mode = serverActiveMode;
-                lastProfile.active_mode = serverActiveMode;
-              }
-            }
+          // Đồng bộ Single Source of Truth từ ESP32: locked_valves, safety_valves, fw_version, ota_state
+          // Nếu ESP32 vẫn đang ở mode relays và đã có groups_profile thì tự động chuyển sang groups
+          if (
+            data.mode === "relays" &&
+            !nowRunning &&
+            !isHardwareOtaBusy(data) &&
+            lastProfile &&
+            Array.isArray(lastProfile.groups_profile?.groups) &&
+            lastProfile.groups_profile.groups.length > 0
+          ) {
+            ensureHardwareGroupsMode();
           }
           if (Array.isArray(data.locked_valves)) {
             const normalizedLocked = normalizeValveArray(data.locked_valves);
@@ -555,14 +561,6 @@ wss.on("connection", (ws, req) => {
         }
 
         if (data.cmd === "change_mode" && data.status === "ok") {
-          if (data.mode === "relays" || data.mode === "groups") {
-            serverActiveMode = data.mode;
-            saveScheduleToFile(serverScheduledTimes, serverActiveMode);
-            if (lastProfile) {
-              lastProfile.mode = serverActiveMode;
-              lastProfile.active_mode = serverActiveMode;
-            }
-          }
           if (Array.isArray(data.safety_valves) && data.safety_valves.length > 0) {
             lastSafetyValves = normalizeValveArray(data.safety_valves);
           }
@@ -582,7 +580,7 @@ wss.on("connection", (ws, req) => {
           if (pendingStartTimes !== null) {
             serverScheduledTimes = pendingStartTimes;
             pendingStartTimes = null;
-            saveScheduleToFile(serverScheduledTimes, serverActiveMode);
+            saveScheduleToFile(serverScheduledTimes);
             if (lastProfile) {
               lastProfile.start_times = serverScheduledTimes;
             }
@@ -598,6 +596,9 @@ wss.on("connection", (ws, req) => {
               };
             }
             pendingGroupsPayload = null;
+            if (lastStatusUpdate && lastStatusUpdate.mode === "relays") {
+              ensureHardwareGroupsMode(true);
+            }
           }
         }
         if (
@@ -613,14 +614,13 @@ wss.on("connection", (ws, req) => {
           pendingStartTimes = null;
         }
         if (data.cmd === "get_profile" && data.status === "ok") {
-          // Đồng bộ mode từ ESP32 (nếu có) và đính kèm lịch hẹn giờ do Server quản lý
-          if (data.mode === "relays" || data.mode === "groups") {
-            if (serverActiveMode !== data.mode) {
-              serverActiveMode = data.mode;
-              saveScheduleToFile(serverScheduledTimes, serverActiveMode);
-            }
-          } else {
-            data.mode = serverActiveMode;
+          // Đính kèm lịch hẹn giờ do Server quản lý và luôn dùng chế độ groups
+          if (
+            data.mode === "relays" &&
+            Array.isArray(data.groups_profile?.groups) &&
+            data.groups_profile.groups.length > 0
+          ) {
+            ensureHardwareGroupsMode();
           }
           data.start_times = serverScheduledTimes;
           data.active_mode = serverActiveMode;
