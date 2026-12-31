@@ -7,12 +7,69 @@ const path = require("path");
 
 const PORT = parseInt(process.env.PORT || "81", 10);
 const GATEWAY_NAME = process.env.GATEWAY_NAME || "Watering Socket Gateway";
+const SCHEDULE_ACK_TIMEOUT_MS = parseInt(process.env.SCHEDULE_ACK_TIMEOUT_MS || "15000", 10);
+const SCHEDULE_CHECK_INTERVAL_MS = parseInt(process.env.SCHEDULE_CHECK_INTERVAL_MS || "10000", 10);
+const UPSTASH_REDIS_REST_URL = (process.env.UPSTASH_REDIS_REST_URL || "").trim().replace(/\/+$/, "");
+const UPSTASH_REDIS_REST_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+const HAS_UPSTASH_CONFIG = Boolean(UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN);
 
-// File lưu trữ lịch hẹn tưới & cấu hình hệ thống bền vững trên Server
+const REDIS_KEY_SCHEDULE = "watering:schedule";
+const REDIS_KEY_SYSTEM_CONFIG = "watering:system_config";
+const REDIS_KEY_PUSH_TOKENS = "watering:push_tokens";
+
+let storageBackend = HAS_UPSTASH_CONFIG ? "upstash" : "file";
+
+// File lưu trữ lịch hẹn tưới & cấu hình hệ thống dự phòng cục bộ trên Server
 const DATA_DIR = path.join(__dirname, "data");
 const SCHEDULE_FILE = path.join(DATA_DIR, "schedule.json");
 const SYSTEM_CONFIG_FILE = path.join(DATA_DIR, "system_config.json");
 const PUSH_TOKENS_FILE = path.join(DATA_DIR, "push_tokens.json");
+
+async function upstashCommand(commandArray) {
+  if (!HAS_UPSTASH_CONFIG) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(UPSTASH_REDIS_REST_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${UPSTASH_REDIS_REST_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(commandArray),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      throw new Error(`HTTP ${response.status}: ${errText.slice(0, 150)}`);
+    }
+    const payload = await response.json();
+    if (payload && payload.error) {
+      throw new Error(String(payload.error));
+    }
+    return payload ? payload.result : null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function upstashGetJson(key) {
+  try {
+    const raw = await upstashCommand(["GET", key]);
+    if (raw === null || raw === undefined || raw === "") return null;
+    return typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch (e) {
+    console.error(`⚠️ [Upstash Redis] Lỗi đọc key "${key}":`, e.message);
+    return undefined;
+  }
+}
+
+function upstashSetJsonAsync(key, value) {
+  if (!HAS_UPSTASH_CONFIG) return;
+  upstashCommand(["SET", key, JSON.stringify(value)]).catch((e) => {
+    console.error(`⚠️ [Upstash Redis] Lỗi ghi key "${key}":`, e.message);
+  });
+}
 
 function loadScheduleFromFile() {
   try {
@@ -36,23 +93,17 @@ function loadScheduleFromFile() {
 }
 
 function saveScheduleToFile(times) {
+  const payload = {
+    start_times: times,
+    active_mode: "groups",
+    updated_at: new Date().toISOString(),
+  };
+  upstashSetJsonAsync(REDIS_KEY_SCHEDULE, payload);
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(
-      SCHEDULE_FILE,
-      JSON.stringify(
-        {
-          start_times: times,
-          active_mode: "groups",
-          updated_at: new Date().toISOString(),
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
+    fs.writeFileSync(SCHEDULE_FILE, JSON.stringify(payload, null, 2), "utf-8");
   } catch (e) {
     console.error("⚠️ [Server Gateway] Lỗi khi ghi file schedule.json:", e.message);
   }
@@ -75,15 +126,16 @@ function loadSystemConfigFromFile() {
 }
 
 function saveSystemConfigToFile(lockedValves) {
+  const payload = {
+    locked_valves: lockedValves,
+    updated_at: new Date().toISOString(),
+  };
+  upstashSetJsonAsync(REDIS_KEY_SYSTEM_CONFIG, payload);
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(
-      SYSTEM_CONFIG_FILE,
-      JSON.stringify({ locked_valves: lockedValves, updated_at: new Date().toISOString() }, null, 2),
-      "utf-8"
-    );
+    fs.writeFileSync(SYSTEM_CONFIG_FILE, JSON.stringify(payload, null, 2), "utf-8");
   } catch (e) {
     console.error("⚠️ [Server Gateway] Lỗi khi ghi file system_config.json:", e.message);
   }
@@ -106,17 +158,75 @@ function loadPushTokensFromFile() {
 }
 
 function savePushTokensToFile(tokens) {
+  const payload = {
+    tokens: tokens,
+    updated_at: new Date().toISOString(),
+  };
+  upstashSetJsonAsync(REDIS_KEY_PUSH_TOKENS, payload);
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
-    fs.writeFileSync(
-      PUSH_TOKENS_FILE,
-      JSON.stringify({ tokens: tokens, updated_at: new Date().toISOString() }, null, 2),
-      "utf-8"
-    );
+    fs.writeFileSync(PUSH_TOKENS_FILE, JSON.stringify(payload, null, 2), "utf-8");
   } catch (e) {
     console.error("⚠️ [Server Gateway] Lỗi khi ghi file push_tokens.json:", e.message);
+  }
+}
+
+async function initPersistentState() {
+  if (!HAS_UPSTASH_CONFIG) {
+    storageBackend = "file";
+    console.log("💾 [Storage] Chưa cấu hình Upstash Redis -> đang dùng file cục bộ (data/*.json).");
+    return;
+  }
+
+  console.log("☁️ [Storage] Đang nạp dữ liệu bền vững từ Upstash Redis...");
+  const [remoteSchedule, remoteConfig, remoteTokens] = await Promise.all([
+    upstashGetJson(REDIS_KEY_SCHEDULE),
+    upstashGetJson(REDIS_KEY_SYSTEM_CONFIG),
+    upstashGetJson(REDIS_KEY_PUSH_TOKENS),
+  ]);
+
+  if (remoteSchedule === undefined && remoteConfig === undefined && remoteTokens === undefined) {
+    storageBackend = "file";
+    console.warn("⚠️ [Storage] Không kết nối được Upstash Redis lúc khởi động -> tạm fallback về file cục bộ.");
+    return;
+  }
+
+  storageBackend = "upstash";
+
+  if (remoteSchedule && Array.isArray(remoteSchedule.start_times)) {
+    serverScheduledTimes = remoteSchedule.start_times
+      .map((t) => (typeof t === "string" ? t.trim() : ""))
+      .filter(Boolean);
+    console.log("📋 [Upstash Redis] Đã nạp lịch hẹn:", serverScheduledTimes);
+  } else if (remoteSchedule === null) {
+    upstashSetJsonAsync(REDIS_KEY_SCHEDULE, {
+      start_times: serverScheduledTimes,
+      active_mode: "groups",
+      updated_at: new Date().toISOString(),
+    });
+    console.log("📋 [Upstash Redis] Khởi tạo lịch hẹn mặc định lần đầu:", serverScheduledTimes);
+  }
+
+  if (remoteConfig && Array.isArray(remoteConfig.locked_valves)) {
+    serverLockedValves = normalizeValveArray(remoteConfig.locked_valves);
+    console.log("🔒 [Upstash Redis] Đã nạp van khóa:", serverLockedValves);
+  } else if (remoteConfig === null) {
+    upstashSetJsonAsync(REDIS_KEY_SYSTEM_CONFIG, {
+      locked_valves: serverLockedValves,
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  if (remoteTokens && Array.isArray(remoteTokens.tokens)) {
+    serverPushTokens = remoteTokens.tokens;
+    console.log(`📲 [Upstash Redis] Đã nạp ${serverPushTokens.length} Push Token(s).`);
+  } else if (remoteTokens === null && serverPushTokens.length > 0) {
+    upstashSetJsonAsync(REDIS_KEY_PUSH_TOKENS, {
+      tokens: serverPushTokens,
+      updated_at: new Date().toISOString(),
+    });
   }
 }
 
@@ -203,6 +313,7 @@ const server = http.createServer((req, res) => {
         safety_valves: lastSafetyValves,
         fw_version: lastFwVersion,
         ota_state: lastOtaState,
+        storage_backend: storageBackend,
         push_tokens_count: serverPushTokens.filter((t) => t.enabled !== false).length,
         timestamp: new Date().toISOString(),
       })
@@ -236,6 +347,60 @@ let lastServerTriggerKey = "";
 let lastKnownRunningState = false;
 let manualStopRequested = false;
 let lastAutoEnsureGroupsAt = 0;
+let lastAutoProfileSyncAt = 0;
+let pendingScheduleAck = null;
+
+function formatScheduleFailureReason(message) {
+  if (!message) return "Thiết bị từ chối lệnh tưới.";
+  switch (message) {
+    case "PCF1_ERROR":
+    case "PCF2_ERROR":
+    case "PCF1_ERROR,PCF2_ERROR":
+      return "Thiết bị đang gặp lỗi mạch điều khiển van (PCF8575).";
+    case "EMPTY_PROFILE":
+      return "Chưa cài đặt nhóm tưới nào trên thiết bị.";
+    case "OTA_BUSY":
+      return "Thiết bị đang cập nhật firmware OTA.";
+    case "MODE_MISMATCH":
+      return "Thiết bị chưa chuyển sang chế độ tưới nhóm.";
+    default:
+      return String(message);
+  }
+}
+
+function clearPendingScheduleAck() {
+  if (!pendingScheduleAck) return null;
+  const current = pendingScheduleAck;
+  if (current.timer) {
+    clearTimeout(current.timer);
+  }
+  pendingScheduleAck = null;
+  return current;
+}
+
+function requestHardwareProfileSync(hwWs, force = false) {
+  if (!hwWs || hwWs.readyState !== WebSocket.OPEN) return;
+  if (!force && lastProfile !== null) return;
+  const now = Date.now();
+  if (!force && now - lastAutoProfileSyncAt < 5000) return;
+  lastAutoProfileSyncAt = now;
+  try {
+    hwWs.send(JSON.stringify({ cmd: "get_profile" }));
+    console.log(`🔄 [${logTimestamp()}] [Server Gateway] Tự động đồng bộ get_profile từ ESP32 vừa kết nối...`);
+  } catch (e) {}
+}
+
+function sendStartProfileGroupsToHardware() {
+  const autoPayload = JSON.stringify({ cmd: "start_profile_groups" });
+  let sentCount = 0;
+  for (const hw of hardwareClients) {
+    if (hw.readyState === WebSocket.OPEN) {
+      hw.send(autoPayload);
+      sentCount += 1;
+    }
+  }
+  return sentCount;
+}
 
 function ensureHardwareGroupsMode(force = false) {
   if (hardwareClients.size === 0) return;
@@ -298,33 +463,75 @@ function checkServerSchedule() {
   if (triggerKey === lastServerTriggerKey) return;
 
   if (serverScheduledTimes.includes(timeStr)) {
+    // Mỗi mốc giờ trong ngày chỉ kích hoạt đúng 1 lần — KHÔNG tự chạy bù muộn
     lastServerTriggerKey = triggerKey;
+
     if (hardwareClients.size === 0) {
       console.log(`⏰ [Server Gateway] Giờ hẹn (${timeStr}) nhưng chưa có bo mạch ESP32 nào kết nối.`);
+      sendExpoPushNotification(
+        `⚠️ Không thể tưới mốc ${timeStr}`,
+        "Thiết bị đang ngoại tuyến. Vui lòng kiểm tra nguồn/WiFi và bật tay nếu cần.",
+        { event: "schedule_failed", reason: "hardware_offline", time: timeStr }
+      );
       return;
     }
     if (isHardwareOtaBusy(lastStatusUpdate)) {
       console.log(`⏰ [Server Gateway] Giờ hẹn (${timeStr}) nhưng ESP32 đang cập nhật Firmware OTA, bỏ qua.`);
+      sendExpoPushNotification(
+        `⚠️ Bỏ qua cữ tưới ${timeStr}`,
+        "Thiết bị đang cập nhật firmware OTA.",
+        { event: "schedule_skipped", reason: "ota_busy", time: timeStr }
+      );
       return;
     }
     if (isHardwareRunning(lastStatusUpdate)) {
       console.log(`⏰ [Server Gateway] Giờ hẹn (${timeStr}) nhưng ESP32 đang trong trạng thái tưới tự động.`);
+      sendExpoPushNotification(
+        `⚠️ Bỏ qua cữ tưới ${timeStr}`,
+        "Hệ thống đang chạy một chu trình tưới khác.",
+        { event: "schedule_skipped", reason: "already_running", time: timeStr }
+      );
       return;
     }
-    const startCmd = "start_profile_groups";
+
+    clearPendingScheduleAck();
     console.log(
-      `⏰ [Server Gateway] ĐÚNG GIỜ HẸN TƯỚI TỰ ĐỘNG (${triggerKey} UTC+7)! Đang phát lệnh ${startCmd} tới Hardware...`
+      `⏰ [Server Gateway] ĐÚNG GIỜ HẸN TƯỚI TỰ ĐỘNG (${triggerKey} UTC+7)! Đang phát lệnh start_profile_groups và chờ ACK (${SCHEDULE_ACK_TIMEOUT_MS}ms)...`
     );
-    const autoPayload = JSON.stringify({ cmd: startCmd });
-    for (const hw of hardwareClients) {
-      if (hw.readyState === WebSocket.OPEN) {
-        hw.send(autoPayload);
-      }
+    const sentCount = sendStartProfileGroupsToHardware();
+    if (sentCount === 0) {
+      sendExpoPushNotification(
+        `⚠️ Không thể tưới mốc ${timeStr}`,
+        "Thiết bị đang ngoại tuyến. Vui lòng kiểm tra nguồn/WiFi và bật tay nếu cần.",
+        { event: "schedule_failed", reason: "hardware_offline", time: timeStr }
+      );
+      return;
     }
+
+    const timer = setTimeout(() => {
+      const expired = clearPendingScheduleAck();
+      if (!expired) return;
+      console.warn(
+        `⚠️ [${logTimestamp()}] [Server Gateway] Hết ${SCHEDULE_ACK_TIMEOUT_MS}ms không nhận được ACK cho cữ tưới ${expired.timeStr}.`
+      );
+      sendExpoPushNotification(
+        `⚠️ Không thể tưới mốc ${expired.timeStr}`,
+        "Thiết bị không phản hồi lệnh tưới. Vui lòng kiểm tra kết nối và bật tay nếu cần.",
+        { event: "schedule_failed", reason: "ack_timeout", time: expired.timeStr }
+      );
+    }, SCHEDULE_ACK_TIMEOUT_MS);
+
+    pendingScheduleAck = {
+      triggerKey,
+      timeStr,
+      timer,
+      modeRetryUsed: false,
+      waitingModeChange: false,
+    };
   }
 }
 
-setInterval(checkServerSchedule, 10000);
+setInterval(checkServerSchedule, SCHEDULE_CHECK_INTERVAL_MS);
 
 // Heartbeat Ping/Pong định kỳ phát hiện socket chết (ESP32 mất nguồn / rớt WiFi đột ngột)
 const HEARTBEAT_INTERVAL_MS = 15000;
@@ -377,6 +584,7 @@ wss.on("connection", (ws, req) => {
     for (const m of mobileClients) {
       if (m.readyState === WebSocket.OPEN) m.send(onlineNotify);
     }
+    requestHardwareProfileSync(ws);
   } else {
     mobileClients.add(ws);
     console.log(`📱 [${logTimestamp()}] [MOBILE ĐÃ KẾT NỐI] Từ IP: ${ip} (Tổng Mobile: ${mobileClients.size})`);
@@ -454,6 +662,7 @@ wss.on("connection", (ws, req) => {
           for (const m of mobileClients) {
             if (m.readyState === WebSocket.OPEN) m.send(onlineNotify);
           }
+          requestHardwareProfileSync(ws);
         }
 
         // Lưu trạng thái gần nhất vào RAM và kích hoạt thông báo Push khi trạng thái tưới tự động thay đổi
@@ -465,6 +674,10 @@ wss.on("connection", (ws, req) => {
             data.system_state.toLowerCase() === "stop";
 
           if (!prevRunning && nowRunning) {
+            if (pendingScheduleAck) {
+              console.log(`✅ [${logTimestamp()}] [Server Gateway] Đã xác nhận cữ tưới ${pendingScheduleAck.timeStr} qua status_update.`);
+              clearPendingScheduleAck();
+            }
             manualStopRequested = false;
             console.log(`🔔 [Push Notification] Kích hoạt thông báo: BẮT ĐẦU tưới tự động!`);
             sendExpoPushNotification(
@@ -563,6 +776,49 @@ wss.on("connection", (ws, req) => {
         if (data.cmd === "change_mode" && data.status === "ok") {
           if (Array.isArray(data.safety_valves) && data.safety_valves.length > 0) {
             lastSafetyValves = normalizeValveArray(data.safety_valves);
+          }
+          if (pendingScheduleAck && pendingScheduleAck.waitingModeChange && data.mode === "groups") {
+            pendingScheduleAck.waitingModeChange = false;
+            console.log(`🔄 [${logTimestamp()}] [Server Gateway] ESP32 đã sang mode groups, gửi lại start_profile_groups cho mốc ${pendingScheduleAck.timeStr}...`);
+            sendStartProfileGroupsToHardware();
+          }
+        }
+
+        if (data.cmd === "change_mode" && data.status === "error") {
+          if (pendingScheduleAck && pendingScheduleAck.waitingModeChange) {
+            const failed = clearPendingScheduleAck();
+            console.warn(`⚠️ [${logTimestamp()}] [Server Gateway] Không thể chuyển sang mode groups cho mốc ${failed.timeStr}: ${data.message}`);
+            sendExpoPushNotification(
+              `⚠️ Không thể tưới mốc ${failed.timeStr}`,
+              formatScheduleFailureReason(data.message),
+              { event: "schedule_failed", reason: data.message || "change_mode_error", time: failed.timeStr }
+            );
+          }
+        }
+
+        if (data.cmd === "start_profile_groups" && data.status === "ok") {
+          if (pendingScheduleAck) {
+            console.log(`✅ [${logTimestamp()}] [Server Gateway] ESP32 đã xác nhận ACK cho cữ tưới ${pendingScheduleAck.timeStr}.`);
+            clearPendingScheduleAck();
+          }
+        }
+
+        if (data.cmd === "start_profile_groups" && data.status === "error") {
+          if (pendingScheduleAck) {
+            if (data.message === "MODE_MISMATCH" && !pendingScheduleAck.modeRetryUsed) {
+              pendingScheduleAck.modeRetryUsed = true;
+              pendingScheduleAck.waitingModeChange = true;
+              console.log(`🔄 [${logTimestamp()}] [Server Gateway] Mốc ${pendingScheduleAck.timeStr} gặp MODE_MISMATCH -> đồng bộ change_mode groups ngay...`);
+              ensureHardwareGroupsMode(true);
+            } else {
+              const failed = clearPendingScheduleAck();
+              console.warn(`⚠️ [${logTimestamp()}] [Server Gateway] Cữ tưới ${failed.timeStr} bị ESP32 từ chối: ${data.message}`);
+              sendExpoPushNotification(
+                `⚠️ Không thể tưới mốc ${failed.timeStr}`,
+                formatScheduleFailureReason(data.message),
+                { event: "schedule_failed", reason: data.message || "hardware_error", time: failed.timeStr }
+              );
+            }
           }
         }
 
@@ -907,6 +1163,17 @@ wss.on("connection", (ws, req) => {
 
       // Thông báo cho Mobile biết bo mạch đã mất kết nối (chỉ khi không còn bo mạch nào kết nối)
       if (hardwareClients.size === 0) {
+        if (pendingScheduleAck) {
+          const failed = clearPendingScheduleAck();
+          console.warn(
+            `⚠️ [${logTimestamp()}] [Server Gateway] ESP32 ngắt kết nối khi đang chờ ACK mốc ${failed.timeStr}.`
+          );
+          sendExpoPushNotification(
+            `⚠️ Không thể tưới mốc ${failed.timeStr}`,
+            "Thiết bị vừa mất kết nối khi đang gửi lệnh tưới. Vui lòng kiểm tra và bật tay nếu cần.",
+            { event: "schedule_failed", reason: "hardware_disconnected", time: failed.timeStr }
+          );
+        }
         // Nếu đang tải OTA giữa chừng mà ESP32 mất nguồn/mất WiFi -> reset để Mobile không bị kẹt banner "Đang tải"
         // Riêng trạng thái "done" (đang reboot theo quy trình) thì giữ nguyên để chờ mạch lên lại
         if (lastOtaState === "downloading") {
@@ -936,13 +1203,20 @@ wss.on("connection", (ws, req) => {
   });
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`\n=============================================================`);
-  console.log(`🌱 WATERING SYSTEM - BIDIRECTIONAL SOCKET SERVER GATEWAY`);
-  console.log(`=============================================================`);
-  console.log(`🚀 WebSocket & HTTP Server đang lắng nghe tại: ws://0.0.0.0:${PORT}`);
-  console.log(`🔗 Health Check URL:                        http://localhost:${PORT}/health`);
-  console.log(`📋 Sơ đồ kết nối:`);
-  console.log(`   📱 Mobile App  <---(ws://IP:${PORT})---> SOCKET SERVER <---(ws://IP:${PORT})---> 🔌 Hardware ESP32`);
-  console.log(`=============================================================\n`);
-});
+initPersistentState()
+  .catch((err) => {
+    console.error("⚠️ [Storage] Lỗi khởi tạo dữ liệu bền vững:", err.message);
+  })
+  .finally(() => {
+    server.listen(PORT, "0.0.0.0", () => {
+      console.log(`\n=============================================================`);
+      console.log(`🌱 WATERING SYSTEM - BIDIRECTIONAL SOCKET SERVER GATEWAY`);
+      console.log(`=============================================================`);
+      console.log(`🚀 WebSocket & HTTP Server đang lắng nghe tại: ws://0.0.0.0:${PORT}`);
+      console.log(`🔗 Health Check URL:                        http://localhost:${PORT}/health`);
+      console.log(`💾 Storage Backend:                         ${storageBackend.toUpperCase()}`);
+      console.log(`📋 Sơ đồ kết nối:`);
+      console.log(`   📱 Mobile App  <---(ws://IP:${PORT})---> SOCKET SERVER <---(ws://IP:${PORT})---> 🔌 Hardware ESP32`);
+      console.log(`=============================================================\n`);
+    });
+  });
